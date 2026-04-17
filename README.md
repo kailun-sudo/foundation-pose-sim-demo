@@ -6,7 +6,11 @@ The current pipeline is:
 
 `RGB-D input -> object pose acquisition -> coordinate transform -> multi-candidate grasp generation -> reachability/collision filtering -> pre-grasp -> descend -> close gripper -> lift`
 
-If you have already run the project and want a deeper code walkthrough, you can also read the local tutorial document [README_TUTORIAL.md](README_TUTORIAL.md).
+If you have already run the project and want a deeper code walkthrough, you can read:
+
+- The local Chinese tutorial: [README_TUTORIAL.md](README_TUTORIAL.md)
+- A short English project introduction: [INTRODUCTION_EN.md](INTRODUCTION_EN.md)
+- A full English tutorial: [TUTORIAL_EN.md](TUTORIAL_EN.md)
 
 ## Quick Start
 
