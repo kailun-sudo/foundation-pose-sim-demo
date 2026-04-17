@@ -73,7 +73,3 @@ What is still simplified:
 If you want the full project tutorial and code walkthrough, read:
 
 - [TUTORIAL_EN.md](TUTORIAL_EN.md)
-
-If you want the original local Chinese tutorial, read:
-
-- [README_TUTORIAL.md](README_TUTORIAL.md)
