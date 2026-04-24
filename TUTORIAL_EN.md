@@ -21,7 +21,7 @@ Recommended reading order:
 
 In one sentence:
 
-> The demo observes a target object with a fixed RGB-D camera, estimates its pose, generates several grasp candidates, filters and scores them, then drives a Panda robot through pre-grasp, descend, close, and lift.
+> The demo observes a target object with a fixed RGB-D camera, estimates its pose, generates grasp/place candidates, filters and scores them, then drives a Panda robot through pre-grasp, descend, close, lift, place, release, and retreat.
 
 Compared with the earlier minimal version, this project now includes a simplified but complete grasp execution loop.
 
@@ -31,7 +31,7 @@ Compared with the earlier minimal version, this project now includes a simplifie
 
 The current pipeline is:
 
-`RGB-D -> pose estimator -> coordinate transform -> multi-candidate grasp planning -> reachability filtering -> collision filtering -> scoring -> pre-grasp -> descend -> close -> lift`
+`RGB-D -> pose estimator -> coordinate transform -> multi-candidate grasp/place planning -> reachability filtering -> sampled trajectory collision filtering -> scoring -> pre-grasp -> descend -> close -> lift -> place -> release -> retreat`
 
 Expanded:
 
@@ -40,10 +40,10 @@ Expanded:
 3. Capture one RGB-D observation from a fixed camera
 4. Estimate `camera_T_object`
 5. Convert it into `base_T_object`
-6. Generate multiple top-down grasp candidates
+6. Generate multiple top-down grasp/place candidates
 7. Evaluate each candidate for:
    - IK reachability
-   - scene collision risk
+   - scene collision risk at key poses and sampled waypoint segments
    - candidate score
 8. Select the best valid candidate
 9. Execute:
@@ -51,6 +51,9 @@ Expanded:
    - `descend`
    - `close gripper`
    - `lift`
+   - `place`
+   - `release`
+   - `retreat`
 
 This is why the project now covers perception, planning, and execution together.
 
@@ -87,6 +90,9 @@ Important command-line flags:
 - `--move-steps`
 - `--pose-source`
 - `--foundationpose-backend`
+- `--attachment-mode`
+- `--skip-place`
+- `--path-step-distance`
 
 This means the main program can already switch between:
 
@@ -124,7 +130,7 @@ This is the main system loop:
 3. Transform it into the robot base frame
 4. Generate and score grasp candidates
 5. Select the best valid candidate
-6. Execute the grasp sequence
+6. Execute the grasp/place sequence
 
 ### 4.4 `execute_grasp_sequence()`
 
@@ -135,6 +141,9 @@ This function performs the staged action sequence:
 3. Descend to grasp pose
 4. Close gripper
 5. Lift the object
+6. Move to a place pose
+7. Release the object
+8. Retreat upward
 
 This is where the previously missing `descend`, `close`, and `lift` steps are now implemented.
 
@@ -180,6 +189,10 @@ The camera module now returns:
 - `depth`
 - `depth_buffer`
 - `segmentation`
+- target `object_mask`
+- target `object_depth`
+- filtered depth
+- target bounding box and depth statistics
 
 and also:
 
@@ -199,6 +212,8 @@ Real 6D pose estimation backends often need:
 - intrinsics
 
 So adding depth was an important step toward real FoundationPose compatibility.
+
+The segmentation-derived object mask is still simulation-only, but it makes the backend interface closer to real 6D pose pipelines that consume RGB, depth, intrinsics, and a target mask.
 
 ---
 
@@ -257,22 +272,30 @@ What you still provide:
 
 The planner is no longer a single fixed-offset pre-grasp generator.
 
-It is now a multi-candidate planner.
+It is now a multi-candidate grasp/place planner.
 
 ### 8.1 Candidate generation
 
-It enumerates several top-down yaw angles:
+It enumerates eight top-down yaw angles and several small lateral offsets:
 
 - 0
+- pi/4
 - pi/2
+- 3pi/4
 - pi
+- 5pi/4
 - 3pi/2
+- 7pi/4
+- centered, left-shifted, and right-shifted grasp centers
 
-For each yaw, it generates:
+For each yaw/offset pair, it generates:
 
 - `pre_grasp_position`
 - `grasp_position`
 - `lift_position`
+- `pre_place_position`
+- `place_position`
+- `retreat_position`
 
 So each candidate is a small staged motion plan, not just one pose.
 
@@ -283,7 +306,9 @@ Each candidate is checked for:
 - pre-grasp reachability
 - grasp reachability
 - lift reachability
-- collision-free status at all stages
+- place and retreat reachability
+- collision-free status at all key stages
+- collision-free status along sampled waypoint segments
 
 ### 8.3 Candidate scoring
 
@@ -293,15 +318,16 @@ The score currently combines:
 - collision-free status
 - minimum clearance
 - IK position error
-- a lightweight yaw preference term
+- sampled path position error
+- lightweight yaw and lateral-offset preference terms
 
 This is how the repository now covers:
 
 - reachability filtering
-- collision filtering
+- key-pose and sampled waypoint collision filtering
 - multi-candidate grasp scoring
 
-It is still a key-pose-level strategy, not a full motion planner.
+It is still not a full global motion planner. It is now stronger than key-pose-only planning because the same Cartesian segments used during execution are sampled during candidate validation.
 
 ---
 
@@ -309,7 +335,7 @@ It is still a key-pose-level strategy, not a full motion planner.
 
 This file now contains the main execution logic for manipulation.
 
-It covers six things.
+It covers eight things.
 
 ### 9.1 Panda loading
 
@@ -342,6 +368,8 @@ This is necessary for joint-space IK control and independent gripper control.
 
 This is where reachability filtering and collision checks are implemented.
 
+`evaluate_linear_path()` repeats that same check over interpolated Cartesian waypoints, so the planner can reject candidates that are safe at the endpoints but unsafe along the segment.
+
 ### 9.5 Gripper control
 
 - `open_gripper()`
@@ -349,13 +377,27 @@ This is where reachability filtering and collision checks are implemented.
 
 These are now real execution steps, not placeholders.
 
-### 9.6 Simplified post-grasp attachment
+### 9.6 Linear waypoint execution
 
-To make the demo robust, the code attaches the object to the hand with a fixed constraint once the object is close enough after closing.
+`move_linear_to_pose()` splits long Cartesian moves into short waypoint moves. This keeps planning and execution closer to each other than a single IK jump per stage.
 
-This is not meant to be a perfect physics-based grasp model. It is a pragmatic choice to make the close-and-lift demo reliable.
+### 9.7 Place and release
 
-That is why `lift` is now implemented, even though the contact model is intentionally simplified.
+`release_object()` opens the gripper, removes any fixed grasp constraint, and steps the simulation so the object can settle at the place pose.
+
+### 9.8 Simplified post-grasp attachment
+
+To make the default demo robust, the code attaches the object to the hand with a fixed constraint once the object is close enough after closing.
+
+This is not meant to be a perfect physics-based grasp model. It is a pragmatic choice to make the close/lift/place demo reliable.
+
+The attachment behavior is now configurable through `--attachment-mode`:
+
+- `constraint`: stable demo mode with a fixed constraint
+- `contact`: contact-only success reporting, without creating a fixed constraint
+- `none`: no post-close attachment
+
+That is why `lift` and `place` are reliable by default, even though the contact model is intentionally simplified.
 
 ---
 
@@ -382,6 +424,9 @@ Inspect:
 
 - `observation["rgb"]`
 - `observation["depth"]`
+- `object_observation["object_mask"]`
+- `object_observation["bbox_xyxy"]`
+- `object_observation["depth_stats"]`
 - `camera_info["intrinsics"]`
 - `camera_info["base_T_camera"]`
 
@@ -421,9 +466,10 @@ This shows:
 Inspect:
 
 - `execution_result["attached"]`
+- `execution_result["released"]`
 - `robot.has_attached_object()`
 
-That tells you whether the close-and-lift stage actually succeeded.
+That tells you whether the close/lift/place/release sequence succeeded.
 
 ---
 
@@ -439,11 +485,15 @@ Implemented by `robot.close_gripper()`.
 
 ### `lift`
 
-Implemented by the final move to `lift_position`.
+Implemented by the move to `lift_position`.
+
+### `place/release/retreat`
+
+Implemented by moving through `pre_place_position`, `place_position`, `robot.release_object()`, and `retreat_position`.
 
 ### `collision filtering`
 
-Implemented in `robot.evaluate_pose_candidate()` using `getClosestPoints()`.
+Implemented in `robot.evaluate_pose_candidate()` and `robot.evaluate_linear_path()` using `getClosestPoints()`.
 
 ### `reachability filtering`
 
@@ -457,6 +507,10 @@ Implemented in `MultiStageGraspPlanner.plan()`.
 
 Implemented through `FixedCamera.capture()`.
 
+### `mask and filtered-depth input`
+
+Implemented through `FixedCamera.extract_object_observation()`.
+
 ### `real FoundationPose integration`
 
 Implemented through `FoundationPoseEstimator` plus `--pose-source foundationpose`.
@@ -469,8 +523,9 @@ It is important to separate “functionally complete for a demo” from “produ
 
 The following are complete for this demo, but simplified:
 
-- lift uses a fixed attachment constraint after grasp
-- collision checking is key-pose based
+- lift uses a fixed attachment constraint by default after grasp
+- attachment can also run in contact-only or no-attachment mode
+- collision checking samples waypoint segments but is not continuous swept-volume checking
 - reachability filtering is IK-based
 - scoring is heuristic
 - FoundationPose integration is adapter-based rather than bundled with a full inference stack
@@ -483,9 +538,9 @@ This is still the right tradeoff for a minimum runnable system.
 
 If you want to keep improving the project, a good order is:
 
-1. add release/place stages
-2. add more waypoints and interpolation during execution
-3. extend collision checks from key poses to motion segments
+1. add failure recovery and re-planning after missed grasps
+2. replace sampled waypoint checks with continuous collision checking
+3. add a real global planner for cluttered scenes
 4. add richer grasp candidate families
 5. connect a real FoundationPose backend
 6. replace fixed attachment with a more realistic grasp/contact model

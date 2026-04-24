@@ -88,6 +88,62 @@ class FixedCamera:
         observation, camera_info = self.capture()
         return observation["rgb"], camera_info
 
+    def extract_object_observation(
+        self,
+        observation: Dict[str, np.ndarray],
+        object_id: int,
+    ) -> Dict[str, object]:
+        """Build mask and depth products for one PyBullet body id."""
+        segmentation = observation["segmentation"]
+        depth_image = observation["depth"]
+        object_mask = self.segmentation_to_body_mask(segmentation, object_id)
+        valid_depth_mask = (
+            np.isfinite(depth_image)
+            & (depth_image > self.near_val)
+            & (depth_image < self.far_val)
+        )
+        clean_object_mask = object_mask & valid_depth_mask
+        filtered_depth = np.where(valid_depth_mask, depth_image, 0.0).astype(np.float32)
+        object_depth = np.where(clean_object_mask, depth_image, 0.0).astype(np.float32)
+        bbox = self.mask_to_bbox(clean_object_mask)
+
+        if np.any(clean_object_mask):
+            object_depth_values = depth_image[clean_object_mask]
+            depth_stats = {
+                "min": float(np.min(object_depth_values)),
+                "max": float(np.max(object_depth_values)),
+                "mean": float(np.mean(object_depth_values)),
+                "pixel_count": int(clean_object_mask.sum()),
+            }
+        else:
+            depth_stats = {
+                "min": None,
+                "max": None,
+                "mean": None,
+                "pixel_count": 0,
+            }
+
+        return {
+            "object_mask": clean_object_mask,
+            "object_depth": object_depth,
+            "filtered_depth": filtered_depth,
+            "bbox_xyxy": bbox,
+            "depth_stats": depth_stats,
+        }
+
+    @staticmethod
+    def segmentation_to_body_mask(segmentation: np.ndarray, object_id: int) -> np.ndarray:
+        body_id_mask = (1 << 24) - 1
+        body_ids = np.bitwise_and(segmentation.astype(np.int64), body_id_mask)
+        return body_ids == int(object_id)
+
+    @staticmethod
+    def mask_to_bbox(mask: np.ndarray) -> tuple[int, int, int, int] | None:
+        ys, xs = np.nonzero(mask)
+        if len(xs) == 0:
+            return None
+        return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+
     def depth_buffer_to_meters(self, depth_buffer: np.ndarray) -> np.ndarray:
         return (
             self.far_val

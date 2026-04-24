@@ -108,13 +108,18 @@ class FoundationPoseEstimator(PoseEstimatorBase):
         if intrinsics is None:
             raise ValueError("FoundationPoseEstimator requires camera intrinsics.")
 
+        metadata = metadata or {}
         request = {
             "rgb_image": rgb_image,
             "depth_image": depth_image,
             "intrinsics": intrinsics,
-            "object_name": None if metadata is None else metadata.get("object_name"),
+            "object_name": metadata.get("object_name"),
             "object_id": object_id,
-            "metadata": metadata or {},
+            "object_mask": metadata.get("object_mask"),
+            "object_bbox": metadata.get("object_bbox"),
+            "object_depth": metadata.get("object_depth"),
+            "filtered_depth_image": metadata.get("filtered_depth"),
+            "metadata": metadata,
         }
         raw_result = self._call_backend(request)
         return self._normalize_backend_result(raw_result, base_T_camera, object_id)

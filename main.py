@@ -63,6 +63,26 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Importable Python module path that exposes a FoundationPose adapter.",
     )
+    parser.add_argument(
+        "--attachment-mode",
+        choices=("constraint", "contact", "none"),
+        default="constraint",
+        help=(
+            "Post-close grasp behavior: stable fixed constraint, contact-only physics, "
+            "or no grasp attachment."
+        ),
+    )
+    parser.add_argument(
+        "--skip-place",
+        action="store_true",
+        help="Lift only and skip the place/release/retreat stages.",
+    )
+    parser.add_argument(
+        "--path-step-distance",
+        type=float,
+        default=0.035,
+        help="Maximum Cartesian waypoint spacing used during execution.",
+    )
     return parser.parse_args()
 
 
@@ -104,18 +124,40 @@ def build_pose_estimator(args: argparse.Namespace, client_id: int) -> PoseEstima
     return GTPoseEstimator(client_id=client_id)
 
 
-def log_candidate_scores(candidates: list[Dict[str, object]], top_k: int = 4) -> None:
+def _candidate_min_clearance(candidate: Dict[str, object]) -> float:
+    pose_clearances = [
+        float(result["clearance"])
+        for result in candidate.get("pose_evaluations", {}).values()
+    ]
+    path_clearances = [
+        float(result["clearance"])
+        for result in candidate.get("path_evaluations", {}).values()
+    ]
+    return min([*pose_clearances, *path_clearances])
+
+
+def _candidate_paths_valid(candidate: Dict[str, object]) -> bool:
+    return all(
+        result["reachable"] and result["collision_free"]
+        for result in candidate.get("path_evaluations", {}).values()
+    )
+
+
+def log_candidate_scores(candidates: list[Dict[str, object]], top_k: int = 6) -> None:
     for candidate in candidates[:top_k]:
         print(
             "[INFO] Candidate",
             candidate["id"],
             f"yaw={candidate['yaw']:.2f}",
+            f"offset={candidate.get('lateral_offset', 0.0):.3f}",
             f"score={candidate['score']:.2f}",
             f"valid={candidate['valid']}",
             f"pre_reachable={candidate['pre_grasp_eval']['reachable']}",
             f"grasp_reachable={candidate['grasp_eval']['reachable']}",
             f"lift_reachable={candidate['lift_eval']['reachable']}",
-            f"min_clearance={min(candidate['pre_grasp_eval']['clearance'], candidate['grasp_eval']['clearance'], candidate['lift_eval']['clearance']):.3f}",
+            f"place_reachable={candidate.get('place_eval', {}).get('reachable')}",
+            f"paths_valid={_candidate_paths_valid(candidate)}",
+            f"min_clearance={_candidate_min_clearance(candidate):.3f}",
         )
 
 
@@ -124,31 +166,62 @@ def execute_grasp_sequence(
     selected_candidate: Dict[str, object],
     target_object_id: int,
     move_steps: int,
+    attachment_mode: str,
+    place_after_grasp: bool,
+    path_step_distance: float,
 ) -> Dict[str, object]:
     robot.open_gripper(steps=100)
 
-    robot.move_to_pose(
+    robot.move_linear_to_pose(
         target_position=selected_candidate["pre_grasp_position"],
         target_orientation=selected_candidate["orientation_xyzw"],
         steps=move_steps,
+        max_step_distance=path_step_distance,
     )
-    robot.move_to_pose(
+    robot.move_linear_to_pose(
         target_position=selected_candidate["grasp_position"],
         target_orientation=selected_candidate["orientation_xyzw"],
         steps=move_steps,
+        max_step_distance=path_step_distance,
     )
     attached = robot.close_gripper(
         target_object_id=target_object_id,
         steps=140,
+        attachment_mode=attachment_mode,
     )
-    robot.move_to_pose(
+    robot.move_linear_to_pose(
         target_position=selected_candidate["lift_position"],
         target_orientation=selected_candidate["orientation_xyzw"],
         steps=move_steps,
+        max_step_distance=path_step_distance,
     )
+
+    released = False
+    if place_after_grasp:
+        robot.move_linear_to_pose(
+            target_position=selected_candidate["pre_place_position"],
+            target_orientation=selected_candidate["orientation_xyzw"],
+            steps=move_steps,
+            max_step_distance=path_step_distance,
+        )
+        robot.move_linear_to_pose(
+            target_position=selected_candidate["place_position"],
+            target_orientation=selected_candidate["orientation_xyzw"],
+            steps=move_steps,
+            max_step_distance=path_step_distance,
+        )
+        robot.release_object(steps=100, settle_steps=60)
+        released = True
+        robot.move_linear_to_pose(
+            target_position=selected_candidate["retreat_position"],
+            target_orientation=selected_candidate["orientation_xyzw"],
+            steps=move_steps,
+            max_step_distance=path_step_distance,
+        )
 
     return {
         "attached": attached,
+        "released": released,
         "has_attached_object": robot.has_attached_object(),
     }
 
@@ -163,8 +236,12 @@ def run_pipeline(
     table_id: int,
     object_name: str,
     move_steps: int,
+    attachment_mode: str,
+    place_after_grasp: bool,
+    path_step_distance: float,
 ) -> Dict[str, object]:
     observation, camera_info = camera.capture()
+    object_observation = camera.extract_object_observation(observation, target_object_id)
     base_to_camera = camera_info["base_T_camera"]
 
     pose_in_camera = estimator.estimate(
@@ -173,7 +250,14 @@ def run_pipeline(
         object_id=target_object_id,
         base_T_camera=base_to_camera,
         intrinsics=camera_info["intrinsics"],
-        metadata={"object_name": object_name},
+        metadata={
+            "object_name": object_name,
+            "object_mask": object_observation["object_mask"],
+            "object_depth": object_observation["object_depth"],
+            "filtered_depth": object_observation["filtered_depth"],
+            "object_bbox": object_observation["bbox_xyxy"],
+            "depth_stats": object_observation["depth_stats"],
+        },
     )
     camera_to_object = pose_in_camera["matrix"]
     base_to_object = compose_transforms(base_to_camera, camera_to_object)
@@ -207,12 +291,20 @@ def run_pipeline(
         axis_length=AXIS_LENGTH,
         life_time=0.0,
     )
+    draw_pose_axes(
+        env.client_id,
+        selected_candidate["place_matrix"],
+        axis_length=AXIS_LENGTH,
+        life_time=0.0,
+    )
 
     object_pos, object_quat = matrix_to_pose(base_to_object)
     print("[INFO] Camera intrinsics:", camera_info["intrinsics"])
     print("[INFO] Pose estimator source:", pose_in_camera["source"])
     print("[INFO] Captured RGB shape:", observation["rgb"].shape)
     print("[INFO] Captured depth shape:", observation["depth"].shape)
+    print("[INFO] Object mask bbox:", object_observation["bbox_xyxy"])
+    print("[INFO] Object depth stats:", object_observation["depth_stats"])
     print(
         "[INFO] Depth range (m):",
         float(np.min(observation["depth"])),
@@ -232,6 +324,7 @@ def run_pipeline(
         "[INFO] Selected candidate:",
         selected_candidate["id"],
         f"yaw={selected_candidate['yaw']:.2f}",
+        f"offset={selected_candidate.get('lateral_offset', 0.0):.3f}",
         f"score={selected_candidate['score']:.2f}",
     )
 
@@ -240,12 +333,20 @@ def run_pipeline(
         selected_candidate=selected_candidate,
         target_object_id=target_object_id,
         move_steps=move_steps,
+        attachment_mode=attachment_mode,
+        place_after_grasp=place_after_grasp,
+        path_step_distance=path_step_distance,
     )
     print("[INFO] Object attached after close:", execution_result["attached"])
-    print("[INFO] Lift stage complete.")
+    if place_after_grasp:
+        print("[INFO] Object released after place:", execution_result["released"])
+        print("[INFO] Lift/place sequence complete.")
+    else:
+        print("[INFO] Lift-only sequence complete.")
 
     return {
         "observation": observation,
+        "object_observation": object_observation,
         "base_T_camera": base_to_camera,
         "camera_T_object": camera_to_object,
         "base_T_object": base_to_object,
@@ -283,6 +384,8 @@ def main() -> int:
             pre_grasp_offset=0.15,
             grasp_offset=0.055,
             lift_offset=0.22,
+            place_offset=(0.0, -0.24, 0.0),
+            trajectory_sample_count=4,
         )
 
         robot.move_to_home(steps=160)
@@ -300,6 +403,9 @@ def main() -> int:
             table_id=table_id,
             object_name=OBJECT_NAME,
             move_steps=args.move_steps,
+            attachment_mode=args.attachment_mode,
+            place_after_grasp=not args.skip_place,
+            path_step_distance=args.path_step_distance,
         )
 
         for _ in range(args.sim_steps):

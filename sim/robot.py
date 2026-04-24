@@ -19,6 +19,8 @@ DEFAULT_OPEN_FINGER_POSITION = 0.04
 DEFAULT_CLOSED_FINGER_POSITION = 0.0
 DEFAULT_POSITION_TOLERANCE = 0.015
 DEFAULT_COLLISION_DISTANCE = 0.03
+DEFAULT_PATH_STEP_DISTANCE = 0.035
+ATTACHMENT_MODES = ("constraint", "contact", "none")
 
 
 def top_down_quaternion(yaw: float = 0.0) -> np.ndarray:
@@ -222,14 +224,22 @@ class SimpleRobotArm:
         target_object_id: int | None = None,
         steps: int = 160,
         attach_threshold: float = 0.06,
+        attachment_mode: str = "constraint",
     ) -> bool:
+        if attachment_mode not in ATTACHMENT_MODES:
+            raise ValueError(f"attachment_mode must be one of {ATTACHMENT_MODES}.")
+
         self._set_gripper_target(DEFAULT_CLOSED_FINGER_POSITION)
         self.step(num_steps=steps)
 
-        if target_object_id is None:
+        if target_object_id is None or attachment_mode == "none":
             return False
 
-        if self._should_attach(target_object_id, attach_threshold):
+        has_contact = self._has_gripper_contact(target_object_id)
+        if attachment_mode == "contact":
+            return has_contact
+
+        if has_contact or self._is_close_to_grasp_link(target_object_id, attach_threshold):
             self.attach_object(target_object_id)
             return True
         return False
@@ -286,6 +296,11 @@ class SimpleRobotArm:
 
     def has_attached_object(self) -> bool:
         return self._attached_constraint_id is not None
+
+    def release_object(self, steps: int = 120, settle_steps: int = 40) -> None:
+        self.open_gripper(steps=steps)
+        self.detach_object()
+        self.step(num_steps=settle_steps)
 
     def move_to_position(self, target_position: Sequence[float], steps: int = 240) -> None:
         self.move_to_pose(
@@ -379,6 +394,55 @@ class SimpleRobotArm:
             "joint_targets": joint_targets,
         }
 
+    def evaluate_linear_path(
+        self,
+        start_position: Sequence[float],
+        target_position: Sequence[float],
+        target_orientation: Sequence[float],
+        obstacle_ids: Sequence[int],
+        allow_contact_ids: Sequence[int] = (),
+        sample_count: int = 5,
+        collision_distance: float = DEFAULT_COLLISION_DISTANCE,
+        position_tolerance: float = DEFAULT_POSITION_TOLERANCE,
+    ) -> Dict[str, object]:
+        start = np.asarray(start_position, dtype=float)
+        target = np.asarray(target_position, dtype=float)
+        sample_count = max(1, int(sample_count))
+        reachable = True
+        collision_free = True
+        minimum_clearance = collision_distance
+        max_position_error = 0.0
+        position_errors: list[float] = []
+        clearances: list[float] = []
+
+        for sample_index in range(1, sample_count + 1):
+            alpha = sample_index / float(sample_count)
+            waypoint_position = (1.0 - alpha) * start + alpha * target
+            result = self.evaluate_pose_candidate(
+                waypoint_position,
+                target_orientation,
+                obstacle_ids=obstacle_ids,
+                allow_contact_ids=allow_contact_ids,
+                collision_distance=collision_distance,
+                position_tolerance=position_tolerance,
+            )
+            reachable = reachable and bool(result["reachable"])
+            collision_free = collision_free and bool(result["collision_free"])
+            minimum_clearance = min(minimum_clearance, float(result["clearance"]))
+            max_position_error = max(max_position_error, float(result["position_error"]))
+            position_errors.append(float(result["position_error"]))
+            clearances.append(float(result["clearance"]))
+
+        return {
+            "reachable": reachable,
+            "collision_free": collision_free,
+            "clearance": float(minimum_clearance),
+            "max_position_error": float(max_position_error),
+            "position_errors": position_errors,
+            "clearances": clearances,
+            "sample_count": sample_count,
+        }
+
     def move_to_pose(
         self,
         target_position: Sequence[float],
@@ -396,6 +460,31 @@ class SimpleRobotArm:
             ee_position = self.get_end_effector_pose()["position"]
             if np.linalg.norm(ee_position - np.asarray(target_position, dtype=float)) < position_tolerance:
                 break
+
+    def move_linear_to_pose(
+        self,
+        target_position: Sequence[float],
+        target_orientation: Sequence[float] | None = None,
+        steps: int = 240,
+        max_step_distance: float = DEFAULT_PATH_STEP_DISTANCE,
+    ) -> None:
+        if target_orientation is None:
+            target_orientation = top_down_quaternion()
+
+        start_position = self.get_end_effector_pose()["position"]
+        target_position_array = np.asarray(target_position, dtype=float)
+        distance = float(np.linalg.norm(target_position_array - start_position))
+        waypoint_count = max(1, int(math.ceil(distance / max_step_distance)))
+        steps_per_waypoint = max(4, int(math.ceil(steps / waypoint_count)))
+
+        for waypoint_index in range(1, waypoint_count + 1):
+            alpha = waypoint_index / float(waypoint_count)
+            waypoint_position = (1.0 - alpha) * start_position + alpha * target_position_array
+            self.move_to_pose(
+                target_position=waypoint_position,
+                target_orientation=target_orientation,
+                steps=steps_per_waypoint,
+            )
 
     def _set_arm_joint_targets(self, joint_targets: Sequence[float]) -> None:
         p.setJointMotorControlArray(
@@ -421,7 +510,19 @@ class SimpleRobotArm:
             physicsClientId=self.client_id,
         )
 
-    def _should_attach(self, target_object_id: int, attach_threshold: float) -> bool:
+    def _has_gripper_contact(self, target_object_id: int) -> bool:
+        for link_index in (*self.gripper_joint_indices, self.grasp_link_index):
+            contact_points = p.getContactPoints(
+                bodyA=self.robot_id,
+                bodyB=target_object_id,
+                linkIndexA=link_index,
+                physicsClientId=self.client_id,
+            )
+            if contact_points:
+                return True
+        return False
+
+    def _is_close_to_grasp_link(self, target_object_id: int, attach_threshold: float) -> bool:
         closest_points = p.getClosestPoints(
             self.robot_id,
             target_object_id,

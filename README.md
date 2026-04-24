@@ -4,7 +4,7 @@ A minimal but complete robot grasp perception and execution simulation demo buil
 
 The current pipeline is:
 
-`RGB-D input -> object pose acquisition -> coordinate transform -> multi-candidate grasp generation -> reachability/collision filtering -> pre-grasp -> descend -> close gripper -> lift`
+`RGB-D input -> object pose acquisition -> coordinate transform -> multi-candidate grasp generation -> reachability/trajectory collision filtering -> pre-grasp -> descend -> close gripper -> lift -> place -> release -> retreat`
 
 If you have already run the project and want a deeper code walkthrough, you can read:
 
@@ -47,13 +47,17 @@ This project is designed as a clean and extensible grasp-perception demo that al
 - A built-in Franka Panda robot with gripper
 - A tabletop scene with a target cube
 - A unified pose-estimation interface
-- A multi-candidate grasp planner
-- Lightweight reachability and collision filtering
-- A four-stage execution sequence:
+- Mask and filtered-depth products for the target object
+- A multi-candidate grasp/place planner
+- Lightweight reachability and sampled trajectory collision filtering
+- A complete staged execution sequence:
   - pre-grasp
   - descend
   - close gripper
   - lift
+  - place
+  - release
+  - retreat
 
 ## Project Status Checklist
 
@@ -64,33 +68,35 @@ This project is designed as a clean and extensible grasp-perception demo that al
 - [x] Franka Panda robot loading
 - [x] Gripper open/close control
 - [x] Fixed RGB-D camera
+- [x] Object mask, bounding box, and filtered depth extraction
 - [x] GT pose estimator
 - [x] Real FoundationPose backend integration interface
 - [x] `base -> camera -> object` transform chain
-- [x] Multi-candidate top-down grasp generation
+- [x] Multi-yaw and lateral-offset top-down grasp generation
 - [x] Reachability filtering
-- [x] Collision filtering
+- [x] Sampled waypoint collision filtering
 - [x] Multi-candidate grasp scoring
 - [x] Pre-grasp execution
 - [x] Descend execution
 - [x] Close-gripper execution
 - [x] Lift execution
+- [x] Place/release/retreat execution
 
 ### Completed With Simplified Implementations
 
 - [x] Post-grasp lifting is stabilized with gripper closing plus a fixed attachment constraint
-- [x] Collision checking is based on candidate-pose `getClosestPoints`, not full trajectory-level planning
-- [x] Reachability is based on IK feasibility and end-effector position error, not a global planner
+- [x] Attachment can be switched to contact-only or disabled with `--attachment-mode`
+- [x] Collision checking samples Cartesian waypoint segments, but is still not a global planner
+- [x] Reachability is based on IK feasibility and end-effector position error
 - [x] FoundationPose is integrated through a backend adapter; you still provide the real backend module, weights, and runtime
 
 ### Good Next Upgrades
 
-- [ ] Continuous trajectory collision checking
-- [ ] Real path planning instead of keyframe-only IK
-- [ ] Release/place pipeline after grasp
+- [ ] Continuous collision checking with swept volumes
+- [ ] Real global path planning instead of sampled Cartesian waypoints
 - [ ] Richer grasp candidates and scoring logic
-- [ ] Depth post-processing, segmentation, and mask-based inputs
-- [ ] More realistic contact modeling instead of fixed attachment
+- [ ] Real mask generation from perception instead of PyBullet segmentation
+- [ ] More realistic contact modeling beyond the optional fixed attachment
 
 ## Environment Setup
 
@@ -160,6 +166,14 @@ python main.py --headless
 python main.py --headless --sim-steps 300 --move-steps 200
 ```
 
+### Run lift-only or contact-only variants
+
+```bash
+python main.py --headless --skip-place
+python main.py --headless --attachment-mode contact
+python main.py --headless --attachment-mode none
+```
+
 ### Use a real FoundationPose backend
 
 ```bash
@@ -183,7 +197,7 @@ The current `main.py` flow is:
 6. Generate multiple top-down grasp candidates
 7. For each candidate:
    - run IK-based reachability filtering
-   - run scene collision filtering
+   - run scene collision filtering at key poses and sampled waypoint segments
    - compute a candidate score
 8. Select the highest-scoring valid candidate
 9. Execute:
@@ -191,6 +205,9 @@ The current `main.py` flow is:
    - `descend`
    - `close gripper`
    - `lift`
+   - `place`
+   - `release`
+   - `retreat`
 
 ## Project Structure
 
@@ -224,7 +241,7 @@ Module responsibilities:
 - `sim/camera.py`: fixed RGB-D camera with RGB, depth, intrinsics, and extrinsics output
 - `sim/objects.py`: load the table and dynamic target object
 - `perception/pose_estimator.py`: GT estimator and FoundationPose backend adapter
-- `planning/grasp_planner.py`: multi-candidate grasp generation plus reachability/collision-aware scoring
+- `planning/grasp_planner.py`: grasp/place candidate generation plus reachability and sampled trajectory collision-aware scoring
 - `utils/transform.py`: pose, quaternion, and homogeneous transform utilities
 - `main.py`: full end-to-end pipeline orchestration
 
@@ -249,6 +266,10 @@ Recommended backend inputs:
 - `rgb_image`
 - `depth_image`
 - `intrinsics`
+- `object_mask`
+- `object_bbox`
+- `object_depth`
+- `filtered_depth_image`
 - `object_name`
 - `object_id`
 - `metadata`
@@ -260,16 +281,18 @@ This keeps the main pipeline unchanged when you swap from GT pose to a real esti
 The current version already supports:
 
 - RGB-D input
+- target-object mask, bbox, filtered depth, and depth statistics
 - GT pose or real FoundationPose backend selection
 - Explicit coordinate transforms
-- Multi-candidate grasp generation
+- Multi-yaw and lateral-offset grasp generation
 - Reachability checks
-- Collision checks
+- Key-pose and sampled waypoint collision checks
 - Candidate scoring and selection
 - Pre-grasp motion
 - Descend motion
 - Gripper closing
 - Object lifting
+- Place, release, and retreat
 
 ## Current Limitations
 
@@ -277,16 +300,16 @@ Even though the checklist is now covered, this is still a minimal runnable demo 
 
 Current limitations:
 
-- Grasp success is stabilized through a simplified fixed-constraint attachment
-- Collision checking is done on key poses, not full trajectories
+- Grasp success defaults to a simplified fixed-constraint attachment, though contact-only and no-attachment modes are available
+- Collision checking samples waypoint segments, but it is not continuous swept-volume collision checking
 - Only top-down grasps are considered
-- There is no full release/place/recovery pipeline yet
+- Place/release is implemented, but recovery and re-planning after failure are not
 - The real FoundationPose runtime is not bundled; you provide it yourself
 
 ## Notes
 
 - The PyBullet world frame is used as the robot base frame in this demo
 - Camera extrinsics are computed from a fixed virtual camera pose
-- The target object is dynamic so the close-and-lift sequence can be demonstrated
+- The target object is dynamic so the close/lift/place/release sequence can be demonstrated
 - If you use VSCode Remote SSH on a Linux VM, prefer the `venv + pip` workflow
 - If you need local macOS ARM execution, prefer `conda-forge::pybullet`
